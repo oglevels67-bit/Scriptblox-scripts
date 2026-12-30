@@ -1,0 +1,289 @@
+-- FunkinAuto.lua : autoplay for Funkin games on the VSRG engine (mobile, WindUI, humanized timing)
+local env = (getgenv and getgenv()) or _G
+if env.FunkinAutoUnload then pcall(env.FunkinAutoUnload) end
+
+local RunService = game:GetService("RunService")
+local VirtualInput = game:GetService("VirtualInputManager")
+
+local enabled, delayMs = false, 0    -- negative presses earlier, positive later
+local presetName, strength, extraMiss = "Pro", 100, 0
+
+local PRESETS = {
+    Perfect = { spread = 0,  drift = 0, limit = 0,   miss = 0 },
+    Pro     = { spread = 9,  drift = 2, limit = 35,  miss = 0 },
+    Human   = { spread = 18, drift = 4, limit = 65,  miss = 0.4 },
+    Sloppy  = { spread = 34, drift = 7, limit = 110, miss = 2 },
+}
+
+local funkin, lastFind = nil, -10
+local held, connections = {}, {}
+local plan = setmetatable({}, { __mode = "k" })  -- [note entry] = what this "player" will do
+local gameOffset, lastOffsetRead, lastLine = 0, -10, nil
+
+---------------------------------------------------------------- find the game's module
+local function looksLikeFunkin(value)
+    return type(value) == "table" and type(rawget(value, "SpawnNote")) == "function"
+        and type(rawget(value, "Active")) == "table" and type(rawget(value, "ByData")) == "table"
+        and type(rawget(value, "Lines")) == "table"
+end
+
+local function inUse(value)
+    return rawget(value, "Gui") ~= nil or next(value.Lines) ~= nil
+end
+
+local function findFunkin()
+    local now = os.clock()
+    if funkin and inUse(funkin) then return end
+    if now - lastFind < 3 then return end
+    lastFind = now
+    if getgc then
+        for _, object in ipairs(getgc(true)) do
+            if looksLikeFunkin(object) then
+                funkin = object
+                if inUse(object) then return end
+            end
+        end
+    end
+    if funkin or not getloadedmodules then return end
+    for _, module in ipairs(getloadedmodules()) do
+        if module.Name == "Funkin" then
+            local ok, result = pcall(require, module)
+            if ok and looksLikeFunkin(result) then funkin = result return end
+        end
+    end
+end
+
+-- your own hitbox offset from the game settings (the game judges hits around it)
+local function readOffset(now)
+    if now - lastOffsetRead < 2 then return end
+    lastOffsetRead = now
+    local ok, value = pcall(function()
+        local globals = getrenv and getrenv()._G or _G
+        return globals.Importer:Get("UserSettings"):Get("HitboxOffset")
+    end)
+    gameOffset = ok and tonumber(value) or 0
+end
+
+---------------------------------------------------------------- input
+local KEYS = { "D", "F", "J", "K" }
+
+local function directReady()
+    local box = funkin and rawget(funkin, "Hitbox")
+    return box and type(box.OnDown) == "function" and box or nil
+end
+
+-- the game's own lane buttons on mobile, D F J K when there are none
+local function press(lane)
+    local box = directReady()
+    if box then
+        if not pcall(box.OnDown, lane) then return nil end
+        return { up = box.OnUp, lane = lane }
+    end
+    local name = KEYS[lane]
+    if not name then return nil end
+    local key = Enum.KeyCode[name]
+    VirtualInput:SendKeyEvent(true, key, false, game)
+    return { key = key }
+end
+
+local function release(lane)
+    local handle = held[lane]
+    if not handle then return end
+    held[lane] = nil
+    pcall(function()
+        if handle.lane then
+            if handle.up then handle.up(handle.lane) end
+        else
+            VirtualInput:SendKeyEvent(false, handle.key, false, game)
+        end
+    end)
+end
+
+local function releaseAll()
+    local lanes = {}
+    for lane in pairs(held) do lanes[#lanes + 1] = lane end
+    for _, lane in ipairs(lanes) do release(lane) end
+end
+
+---------------------------------------------------------------- humanizer
+local drift, played, lastNoteMs, chordError, lastAt = 0, 0, nil, 0, {}
+
+local function gauss()
+    local a = 1 - math.random()
+    return math.sqrt(-2 * math.log(a)) * math.cos(2 * math.pi * math.random())
+end
+
+local function clamp(value, low, high)
+    if value < low then return low elseif value > high then return high end
+    return value
+end
+
+-- decides once per note: how early or late, and whether it gets dropped
+local function planNote(note, lane)
+    local preset = PRESETS[presetName]
+    local scale = strength / 100
+    local timeMs = note.HitClock * 1000
+    local gap = lastNoteMs and math.abs(timeMs - lastNoteMs) or 1000
+    local err
+    if gap <= 2 then  -- chord: the fingers land almost together
+        err = chordError + gauss() * math.min(preset.spread, 4) / 2 * scale
+    else
+        drift = drift * 0.92 + gauss() * preset.drift * 0.4
+        local density = 1 + clamp((160 - gap) / 160, 0, 1) * 0.7   -- streams are harder
+        local fatigue = 1 + math.min(played / 2000, 0.25)
+        err = (drift + gauss() * preset.spread * density * fatigue) * scale
+        chordError = err
+    end
+    err = clamp(err, -preset.limit * scale, preset.limit * scale)
+    lastNoteMs, played = timeMs, played + 1
+
+    local at = timeMs + err
+    if lastAt[lane] and at < lastAt[lane] + 30 then err = lastAt[lane] + 30 - timeMs end
+    lastAt[lane] = timeMs + err
+
+    local skip = (note.Length or 0) <= 0 and math.random() * 100 < preset.miss + extraMiss
+    return { err = err, skip = skip, done = false, hold = 40 + math.random() * 60, tail = 15 + math.random() * 55 }
+end
+
+---------------------------------------------------------------- autoplay
+local statusText, statusBox, lastStatusAt = "off", nil, 0
+
+local function refreshStatus(now)
+    if not statusBox or now - lastStatusAt < 0.5 then return end
+    lastStatusAt = now
+    pcall(function() statusBox:SetDesc(statusText) end)
+end
+
+local function newSong()
+    releaseAll()
+    plan = setmetatable({}, { __mode = "k" })
+    drift, played, lastNoteMs, chordError, lastAt = 0, 0, nil, 0, {}
+end
+
+local function laneOf(note)
+    local data = note.Data
+    return data and (data.Type or 1) or nil
+end
+
+local function step(deltaTime)
+    local now = os.clock()
+    refreshStatus(now)
+    if not enabled then return end
+    findFunkin()
+    if not funkin then statusText = "waiting for the game" return end
+
+    local line = funkin.Lines[1]
+    if line ~= lastLine then
+        lastLine = line
+        newSong()
+    end
+    if not line then releaseAll() statusText = "waiting for a song" return end
+    if funkin.FrozenAt then releaseAll() statusText = "paused" return end
+    readOffset(now)
+
+    for lane, handle in pairs(held) do
+        if now >= handle.releaseAt then release(lane) end
+    end
+
+    local lead = math.min(deltaTime * 500, 25)
+    local upcoming, due = {}, {}
+    for _, note in ipairs(funkin.Active) do
+        -- Mine is set by the game from the side you are playing
+        if note.Mine and not note.WasHit and not note.Missed and not (note.Data and note.Data.Hazard) then
+            local lane = laneOf(note)
+            local delta = (now - note.HitClock) * 1000 - gameOffset - delayMs  -- 0 = on the receptor
+            if lane and delta > -400 and delta < 150 then
+                if plan[note] then
+                    if not plan[note].done and delta >= plan[note].err - lead then
+                        due[#due + 1] = { note = note, lane = lane, delta = delta }
+                    end
+                else
+                    upcoming[#upcoming + 1] = { note = note, lane = lane }
+                end
+            end
+        end
+    end
+
+    table.sort(upcoming, function(a, b) return a.note.HitClock < b.note.HitClock end)
+    for _, item in ipairs(upcoming) do plan[item.note] = planNote(item.note, item.lane) end
+
+    table.sort(due, function(a, b) return a.note.HitClock < b.note.HitClock end)
+    local used = {}
+    for _, item in ipairs(due) do
+        local note, lane = item.note, item.lane
+        local entry = plan[note]
+        if entry.skip then
+            entry.done = true
+        elseif not used[lane] then
+            used[lane], entry.done = true, true
+            release(lane)
+            local handle = press(lane)
+            if handle then
+                local length = note.Length or 0
+                local wait = length > 0 and math.max(length - item.delta, 0) + entry.tail or entry.hold
+                handle.releaseAt = now + wait / 1000
+                held[lane] = handle
+            end
+        end
+    end
+    statusText = "playing"
+end
+
+---------------------------------------------------------------- WindUI
+local WindUI, window
+for _, url in ipairs({
+    "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
+    "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+}) do
+    local ok, library = pcall(function() return loadstring(game:HttpGet(url))() end)
+    if ok and type(library) == "table" and library.CreateWindow then WindUI = library break end
+end
+if not WindUI then warn("Funkin Auto: WindUI did not load") return end
+
+local unloaded = false
+env.FunkinAutoUnload = function()
+    if unloaded then return end
+    unloaded, enabled = true, false
+    releaseAll()
+    for _, connection in ipairs(connections) do connection:Disconnect() end
+    pcall(function() window:Destroy() end)
+    env.FunkinAutoUnload = nil
+end
+
+window = WindUI:CreateWindow({
+    Title = "Funkin Auto",
+    Icon = "music",
+    Folder = "FunkinAuto",
+    Size = UDim2.fromOffset(460, 340),
+})
+pcall(function() window:OnDestroy(function() env.FunkinAutoUnload() end) end)
+
+local main = window:Tab({ Title = "Play", Icon = "play" })
+statusBox = main:Paragraph({ Title = "Status", Desc = "off" })
+main:Toggle({ Title = "Autoplay", Value = false, Callback = function(value)
+    enabled = value
+    if not value then releaseAll() end
+    statusText = value and "on" or "off"
+end })
+main:Dropdown({
+    Title = "Play Style",
+    Values = { "Perfect", "Pro", "Human", "Sloppy" },
+    Value = presetName,
+    Callback = function(value)
+        if type(value) == "table" then value = value.Title or value[1] end
+        if PRESETS[value] then presetName = value end
+    end,
+})
+local tune = window:Tab({ Title = "Tune", Icon = "sliders-horizontal" })
+tune:Slider({ Title = "Hit Delay (ms)", Desc = "Hits early: raise. Hits late: lower.", Step = 1,
+    Value = { Min = -80, Max = 80, Default = delayMs },
+    Callback = function(value) delayMs = tonumber(value) or delayMs end })
+tune:Slider({ Title = "Human Strength (%)", Step = 5,
+    Value = { Min = 25, Max = 200, Default = strength },
+    Callback = function(value) strength = tonumber(value) or strength end })
+tune:Slider({ Title = "Extra Misses (%)", Step = 1,
+    Value = { Min = 0, Max = 15, Default = extraMiss },
+    Callback = function(value) extraMiss = tonumber(value) or extraMiss end })
+tune:Button({ Title = "Unload", Callback = function() env.FunkinAutoUnload() end })
+
+connections[#connections + 1] = RunService.Heartbeat:Connect(step)
