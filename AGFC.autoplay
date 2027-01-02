@@ -1,0 +1,263 @@
+-- funkin_autoplay.lua
+-- Autoplay for the Funkin FNF clone. Hits notes directly, so the game's BOTPLAY flag stays off.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local environment = getgenv and getgenv() or _G
+if environment.FunkinAutoplayUnload then
+	environment.FunkinAutoplayUnload()
+end
+
+local gc_scan = getgc
+assert(gc_scan, "Funkin autoplay needs an executor with getgc")
+
+local LANE_KEY = "autoplay"
+local RESCAN_SECONDS = 2
+local TOGGLE_KEY = Enum.KeyCode.F6
+-- Note kinds the game's own botplay refuses to press.
+local HARMFUL_KINDS = {
+	phantomnote = true, trickyhell = true, trickydeath = true,
+	unoffredring = true, unoffblock = true, unoffglitch = true,
+}
+-- spread and limit are in milliseconds. Sick is 45 or less, good is 90 or less.
+local MODES = {
+	{ name = "PERFECT", spread = 2, limit = 4 },
+	{ name = "LEGIT", spread = 22, limit = 70 },
+	{ name = "SLOPPY", spread = 45, limit = 125 },
+}
+local MISS_STEPS = { 0, 1, 3, 7 }
+
+local settings = { enabled = true, mode_index = 1, miss_index = 1, anti_afk = true }
+local state_manager, conductor_module
+local last_scan = -RESCAN_SECONDS
+local release_at = {}
+local note_plans = {}
+local connections = {}
+
+local function find_game_objects()
+	for _, object in gc_scan(true) do
+		if type(object) ~= "table" then
+			continue
+		end
+		local screen = rawget(object, "screen")
+		if typeof(screen) == "Instance" and screen.Parent and rawget(object, "switching") ~= nil then
+			state_manager = object
+		end
+		local instance = rawget(object, "instance")
+		if type(instance) == "table" and rawget(instance, "songPosition") ~= nil then
+			conductor_module = object
+		end
+	end
+end
+
+local function current_play_state()
+	local manager_alive = state_manager and state_manager.screen and state_manager.screen.Parent
+	if not (manager_alive and conductor_module) then
+		if os.clock() - last_scan < RESCAN_SECONDS then
+			return nil
+		end
+		last_scan = os.clock()
+		find_game_objects()
+		if not (state_manager and conductor_module) then
+			return nil
+		end
+	end
+	local state = state_manager.current
+	if state and state.playerStrumline and state.goodNoteHit then
+		return state
+	end
+	return nil
+end
+
+local function release_lanes(strumline, song_position)
+	for direction, release_time in release_at do
+		if song_position == nil or song_position >= release_time then
+			release_at[direction] = nil
+			if strumline then
+				strumline:releaseKey(direction, LANE_KEY)
+				strumline:playStatic(direction)
+			end
+		end
+	end
+end
+
+local function plan_for(note)
+	local plan = note_plans[note]
+	if not plan or plan.note_data ~= note.noteData then
+		local mode = MODES[settings.mode_index]
+		-- Box-Muller: most hits land near zero, a few drift toward the limit.
+		local gaussian = math.sqrt(-2 * math.log(1 - math.random())) * math.cos(2 * math.pi * math.random())
+		plan = {
+			note_data = note.noteData,
+			offset_ms = math.clamp(gaussian * mode.spread, -mode.limit, mode.limit),
+			skip = math.random() * 100 < MISS_STEPS[settings.miss_index],
+		}
+		note_plans[note] = plan
+	end
+	return plan
+end
+
+local function play_frame(delta_seconds)
+	local state = current_play_state()
+	if not state then
+		table.clear(release_at)
+		return
+	end
+	local strumline = state.playerStrumline
+	if not settings.enabled then
+		release_lanes(strumline, nil)
+		return
+	end
+	if state.pause or state.pauseOptions or state.gameOver or state.leaving or state.destroyed or state.isBotPlay then
+		return
+	end
+
+	local song_position = conductor_module.instance.songPosition
+	local half_frame_ms = math.min(delta_seconds, 0.05) * 500
+	local notes = strumline:getNotesMayHit()
+	table.sort(notes, function(first, second)
+		return first.strumTime < second.strumTime
+	end)
+
+	-- The game recycles note objects, so only plans for notes that are hittable right now survive.
+	local live_plans = {}
+	for _, note in notes do
+		live_plans[note] = note_plans[note]
+	end
+	note_plans = live_plans
+
+	for _, note in notes do
+		local kind = note.noteData and note.noteData.kind
+		if kind and HARMFUL_KINDS[kind] then
+			continue
+		end
+		local plan = plan_for(note)
+		if plan.skip or plan.done or song_position + half_frame_ms < note.strumTime + plan.offset_ms then
+			continue
+		end
+		plan.done = true
+		-- The game judges songPosition - strumTime - input age, so the input age sets the exact offset.
+		local press_clock = os.clock() - (song_position - note.strumTime - plan.offset_ms) / 1000
+		if kind == "ringnote" then
+			state.scripts:ringKey(true, LANE_KEY, press_clock)
+			state.scripts:ringKey(false, LANE_KEY, press_clock)
+		else
+			local direction = note.direction
+			local length = note.noteData and note.noteData.length or 0
+			strumline:pressKey(direction, LANE_KEY)
+			state:goodNoteHit(note, press_clock)
+			strumline:playConfirm(direction)
+			release_at[direction] = note.strumTime + math.max(length, 0) + 90
+		end
+	end
+	release_lanes(strumline, song_position)
+end
+
+local screen_gui = Instance.new("ScreenGui")
+screen_gui.Name = "FunkinAutoplay"
+screen_gui.ResetOnSpawn = false
+screen_gui.DisplayOrder = 999
+screen_gui.Parent = gethui and gethui() or CoreGui
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(150, 178)
+panel.Position = UDim2.new(0, 12, 0.3, 0)
+panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+panel.Active = true
+panel.Parent = screen_gui
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+
+local function make_button(row, text, on_click)
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.new(1, -12, 0, 28)
+	button.Position = UDim2.fromOffset(6, 6 + row * 34)
+	button.BackgroundColor3 = Color3.fromRGB(45, 45, 58)
+	button.TextColor3 = Color3.new(1, 1, 1)
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 13
+	button.Text = text
+	button.Parent = panel
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+	table.insert(connections, button.Activated:Connect(function()
+		on_click(button)
+	end))
+	return button
+end
+
+local function toggle_autoplay(button)
+	settings.enabled = not settings.enabled
+	button.Text = settings.enabled and "AUTO: ON" or "AUTO: OFF"
+end
+
+local toggle_button = make_button(0, "AUTO: ON", toggle_autoplay)
+make_button(1, "PERFECT", function(button)
+	settings.mode_index = settings.mode_index % #MODES + 1
+	button.Text = MODES[settings.mode_index].name
+end)
+make_button(2, "MISS: 0%", function(button)
+	settings.miss_index = settings.miss_index % #MISS_STEPS + 1
+	button.Text = "MISS: " .. MISS_STEPS[settings.miss_index] .. "%"
+end)
+make_button(3, "ANTI-AFK: ON", function(button)
+	settings.anti_afk = not settings.anti_afk
+	button.Text = settings.anti_afk and "ANTI-AFK: ON" or "ANTI-AFK: OFF"
+end)
+local status_button = make_button(4, "finding game...", function() end)
+
+local show_button = Instance.new("TextButton")
+show_button.Size = UDim2.fromOffset(36, 36)
+show_button.Position = UDim2.new(0, 12, 0.3, -42)
+show_button.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+show_button.TextColor3 = Color3.new(1, 1, 1)
+show_button.Text = "AP"
+show_button.Parent = screen_gui
+Instance.new("UICorner", show_button).CornerRadius = UDim.new(0, 8)
+table.insert(connections, show_button.Activated:Connect(function()
+	panel.Visible = not panel.Visible
+end))
+
+local last_error
+table.insert(connections, RunService.Heartbeat:Connect(function(delta_seconds)
+	local ok, message = pcall(play_frame, delta_seconds)
+	if not ok and message ~= last_error then
+		last_error = message
+		warn("[funkin autoplay] " .. tostring(message))
+	end
+	local state = state_manager and state_manager.current
+	if not ok then
+		status_button.Text = "ERROR (see F9)"
+	elseif not state_manager then
+		status_button.Text = "finding game..."
+	elseif state and state.playerStrumline then
+		status_button.Text = "combo " .. (state.tallies and state.tallies.combo or 0)
+	else
+		status_button.Text = "waiting for song"
+	end
+end))
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, typing)
+	if not typing and input.KeyCode == TOGGLE_KEY then
+		toggle_autoplay(toggle_button)
+	end
+end))
+
+local virtual_user = game:GetService("VirtualUser")
+table.insert(connections, Players.LocalPlayer.Idled:Connect(function()
+	if settings.anti_afk then
+		virtual_user:CaptureController()
+		virtual_user:ClickButton2(Vector2.new())
+	end
+end))
+
+environment.FunkinAutoplayUnload = function()
+	for _, connection in connections do
+		connection:Disconnect()
+	end
+	local state = state_manager and state_manager.current
+	release_lanes(state and state.playerStrumline, nil)
+	screen_gui:Destroy()
+	environment.FunkinAutoplayUnload = nil
+end
